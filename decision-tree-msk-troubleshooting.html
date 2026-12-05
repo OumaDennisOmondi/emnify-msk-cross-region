@@ -1,0 +1,493 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Amazon MSK (Apache Kafka) Troubleshooting Decision Tree</title>
+<!--
+  OPTION 1: Self-contained HTML, diagrams rendered client-side with Mermaid.js.
+  - Needs internet access (loads marked.js + mermaid.js from CDN).
+  - Full fidelity with the source .md; edit the markdown inside <script id="md"> to update.
+  - Works in any modern browser. For an offline/no-JS version use the *-nojs.html file.
+-->
+<style>
+  :root { --fg:#1b1b1b; --muted:#555; --accent:#0972d3; --border:#d5dbdb; --bg:#fff; --code:#f2f3f3; }
+  html, body { overflow-x: auto; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+         color: var(--fg); margin: 0; padding: 28px 32px 80px; line-height: 1.55; background: var(--bg); }
+  h1 { font-size: 1.9rem; border-bottom: 2px solid var(--border); padding-bottom: .3em; }
+  h2 { font-size: 1.4rem; margin-top: 2em; border-bottom: 1px solid var(--border); padding-bottom: .2em; }
+  h3 { font-size: 1.1rem; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  code { background: var(--code); padding: .12em .35em; border-radius: 4px; font-size: .9em; }
+  pre code { display: block; padding: 12px; overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; margin: 1em 0; font-size: .92rem; }
+  th, td { border: 1px solid var(--border); padding: 8px 10px; text-align: left; vertical-align: top; }
+  th { background: var(--code); }
+  blockquote { border-left: 4px solid var(--accent); margin: 1em 0; padding: .2em 1em; color: var(--muted); background: #f7fbff; }
+  hr { border: none; border-top: 1px solid var(--border); margin: 2em 0; }
+  .mermaid { background: #fbfcfd; border: 1px solid var(--border); border-radius: 8px; padding: 16px; margin: 1.2em 0; display: block; width: max-content; min-width: 100%; }
+  /* clickable cross-branch nodes: distinct fill + underlined label */
+  .mermaid .node.clickable { cursor: pointer; }
+  .mermaid .node.clickable rect,
+  .mermaid .node.clickable polygon,
+  .mermaid .node.clickable circle,
+  .mermaid .node.clickable path { fill: #d3e4ff !important; stroke: #5b8def !important; stroke-width: 1.5px !important; }
+  .mermaid .node.clickable text,
+  .mermaid .node.clickable tspan,
+  .mermaid .node.clickable .nodeLabel { fill: #0a3d91 !important; color: #0a3d91 !important; text-decoration: underline; }
+  #status { font-size: .85rem; color: var(--muted); padding: 8px 12px; background: var(--code); border-radius: 6px; }
+</style>
+</head>
+<body>
+<div id="status">Rendering… if this message stays, your environment is offline or blocks CDNs — open the <code>-nojs.html</code> version instead.</div>
+<article id="content"></article>
+
+<!-- Source of truth: the original markdown, embedded verbatim. -->
+<script id="md" type="text/markdown">
+# Amazon MSK (Apache Kafka) Troubleshooting Decision Tree
+
+A triage-first decision tree for Amazon MSK **Provisioned/Apache Kafka** cases, built directly on the internal MSK Playbooks. Scope is Kafka only — MSK Connect and MSK Replicator are intentionally excluded.
+
+Each branch maps a symptom to the metrics and thresholds to check, the resolution path, and a clear **resolve vs. escalate** call, with a link to the source playbook. Almost every branch starts the same way: **confirm cluster health first**, because high CPU, full disk, or an unhealthy broker surfaces as "connectivity", "auth", "rebalance", or "lag".
+
+> Public references used throughout: [Troubleshoot MSK](https://docs.aws.amazon.com/msk/latest/developerguide/troubleshooting.html), [Best practices](https://docs.aws.amazon.com/msk/latest/developerguide/bestpractices.html), [MSK metrics](https://docs.aws.amazon.com/msk/latest/developerguide/metrics-details.html), [Port info](https://docs.aws.amazon.com/msk/latest/developerguide/port-info.html).
+
+---
+
+## Step 0: Scope the case
+
+| Capture | Why |
+| --- | --- |
+| Cluster ARN, instance type (t3.small vs m5/m7g), broker count | Limits and CPU model differ; t3 is burst-credit based |
+| Auth mode -> port | plaintext 9092, TLS 9094, SASL/SCRAM 9096, IAM 9098 |
+| Exact client command, library + version, full error text | Classify and reproduce |
+| First time connecting, or sudden regression? Intermittent or continuous? Timestamp? | Separates setup errors from health events |
+| Same VPC, or peering/TGW/endpoint/public access? | Network path |
+
+```mermaid
+%%{init: {'flowchart': {'wrappingWidth': 400, 'nodeSpacing': 55, 'rankSpacing': 70, 'useMaxWidth': false}}}%%
+flowchart TD
+    A[MSK Kafka case] --> H{Cluster healthy?<br/>Branch E first}
+    H -->|No| E[Fix health: Disk / CPU / Broker down]
+    H -->|Yes| C{Symptom class?}
+    C -->|Cannot connect /<br/>produce / consume| NET[Branch A:<br/>Connectivity & Prod/Cons]
+    C -->|SSL or TLS<br/>handshake fails| TLS[Branch B:<br/>TLS / mTLS]
+    C -->|IAM auth fails /<br/>disconnects| IAM[Branch C:<br/>IAM Auth]
+    C -->|Authorized<br/>but denied| ACL[Branch D:<br/>ACL / Authz]
+    C -->|Disk full /<br/>broker down| DISK[Branch F:<br/>Disk Full & Recovery]
+    C -->|High CPU| CPU[Branch G:<br/>High CPU]
+    C -->|Slow / timeouts /<br/>undersized| PERF[Branch H:<br/>Performance & Sizing]
+    C -->|Rebalancing<br/>loops| REB[Branch I:<br/>Consumer Rebalance]
+    C -->|Consumer lag<br/>growing| LAG[Branch J:<br/>Consumer Lag]
+    C -->|Too many<br/>open files| FILES[Branch K:<br/>Topic Config / Open Files]
+    click NET "#branch-a" "Go to Branch A" _self
+    click TLS "#branch-b" "Go to Branch B" _self
+    click IAM "#branch-c" "Go to Branch C" _self
+    click ACL "#branch-d" "Go to Branch D" _self
+    click DISK "#branch-f" "Go to Branch F" _self
+    click CPU "#branch-g" "Go to Branch G" _self
+    click PERF "#branch-h" "Go to Branch H" _self
+    click REB "#branch-i" "Go to Branch I" _self
+    click LAG "#branch-j" "Go to Branch J" _self
+    click FILES "#branch-k" "Go to Branch K" _self
+    click E "#branch-e" "Go to Branch E" _self
+```
+
+---
+
+## Branch E: Cluster Health (run this first)
+
+Source: Cluster Health · Broker/ZooKeeper down
+
+```mermaid
+%%{init: {'flowchart': {'wrappingWidth': 400, 'nodeSpacing': 55, 'rankSpacing': 70, 'useMaxWidth': false}}}%%
+flowchart TD
+    E0[Health check] --> E1{ActiveControllerCount}
+    E1 -->|sum != 1| E1b[Controller switch: patching, config-change<br/>rolling restart, or hardware. Investigate / escalate]
+    E1 -->|sum = 1| E2{ZooKeeperSessionState = 1?}
+    E2 -->|No, not 1 for 5min+| E2b[Broker-to-ZK session lost.<br/>Correlate CPU, Disk, URP. Possible broker OOM]
+    E2 -->|Yes| E3{KafkaDataLogsDiskUsed}
+    E3 -->|High| DISK[Branch F]
+    E3 -->|OK| E4{CpuUser + CpuSystem}
+    E4 -->|High| CPU[Branch G]
+    E4 -->|OK| E5{URP / UnderMinIsr / Offline}
+    E5 -->|URP greater than 0<br/>but UnderMinIsr = 0| E5b[Usually patching / single broker reboot.<br/>OK if cluster is HA. Confirm via PHD event log]
+    E5 -->|UnderMinIsr greater than 0<br/>or Offline greater than 0| E5c[Producers blocked on acks=all.<br/>Fix replication factor / min.insync.replicas / escalate]
+    E5 -->|All zero| E6{Cluster in HEALING?}
+    E6 -->|Yes| E6b[If HEALING is perpetual or non-load-induced,<br/>escalate to the Service Team<br/>to get the heal reason]
+    E6 -->|No| OK[Healthy: return to symptom branch]
+    click DISK "#branch-f" "Go to Branch F" _self
+    click CPU "#branch-g" "Go to Branch G" _self
+```
+
+Key facts and thresholds:
+- **ActiveControllerCount**: with `sum` statistic must be exactly **1**; with `average` it is `1/N` brokers (e.g. 0.33 on a 3-broker cluster). Anything else means a controller switch (patching, customer config change -> rolling restart, or hardware failure). Always alarm/triage on `sum` — see footnote.[^acc]
+- **ZooKeeperSessionState**: ideal value **1** (CONNECTED). Sustained non-1 for ~5 min means the broker lost its ZK session — correlate with CpuUser, KafkaDataLogsDiskUsed, UnderReplicatedPartitions; can also be broker OOM.
+- **Connections (IAM listener)**: client connection count should be **&lt; 3000**; creation rate **&lt; 4/s on t3**, **&lt; 100/s** otherwise.
+- **Storage throughput**: Volume Busy Time near 100%, or Read+Write throughput near the volume limit (gp2 default **250 MB/s**) indicates I/O bottleneck -> provision more throughput or review workload (compaction, reads from old offsets, high writes).
+- **Network**: `TrafficShaping`, `BwInAllowanceExceededEth1`, `BwOutAllowanceExceededEth1` should be **0**; persistent non-zero means bandwidth exceeded -> add brokers / scale up.
+- **Heap**: `HeapMemoryAfterG1GCUsePercentage` should be **&lt; 90%** (&gt;90% causes CPU/cluster impact); best-practice target **&lt; 60%**.
+- **t3.small**: baseline 20% vCPU. Once CpuUser+CpuSystem stays &gt; 20%, `CpuCreditBalance` drains; near 0 the broker goes unavailable. Not for production.
+- **UnderMinIsrPartitions**: 0 even when URP &gt; 0 means producers/consumers continue (cluster is HA). UnderMinIsr &gt; 0 means writes with `acks=all` fail (`NotEnoughReplicas`).
+
+Resolve vs escalate: sizing, partitions, RF/minISR, and connection counts are **customer-side**. Perpetual non-load HEALING, controller stuck, or broker not recovering -> **cut a TT to Service Team**.
+
+[^acc]: **Why `sum` and not `average` for ActiveControllerCount?** The metric is emitted per broker (`1` if that broker is the active controller, `0` if not), and exactly one broker should be controller. `sum` aggregates to exactly **1** on a healthy cluster regardless of broker count, so the failure cases are unambiguous: `0` = no controller, `2` = two controllers / a switch in progress or split-brain. `average` is `sum/N`, so "healthy" becomes a broker-count-dependent fraction (0.33 on 3 brokers, 0.167 on 6) that shifts on every resize, is easy to misread, and smooths over short transitions. Use `average` only if you specifically want the per-broker normalized view and already know `N`. Caveat: with `sum`, missing datapoints (e.g. during an outage) can read as missing rather than `0`, so always pair it with `ZooKeeperSessionState` and broker-down checks rather than relying on the controller metric alone.
+
+---
+
+## Branch A: Connectivity / cannot produce or consume
+
+Source: Connectivity Troubleshooting · Producer or Consumer Errors · NLB
+
+```mermaid
+%%{init: {'flowchart': {'wrappingWidth': 400, 'nodeSpacing': 55, 'rankSpacing': 70, 'useMaxWidth': false}}}%%
+flowchart TD
+    A0[Cannot connect / produce / consume] --> A1{Cluster healthy? Branch E}
+    A1 -->|No| A1b[Fix health first]
+    A1 -->|Yes| A2{telnet broker PORT works?}
+    A2 -->|No| A3{One broker only, or all?}
+    A3 -->|One broker| A3a[One-Broker-Connectivity playbook;<br/>check that broker online via ActiveControllerCount]
+    A3 -->|All| A4{dig +short resolves broker?}
+    A4 -->|No| A4b[DNS / VPC resolver issue]
+    A4 -->|Yes| A5[SG inbound on auth-mode port, NACL,<br/>route, cross-VPC peering/TGW/endpoint, public access]
+    A2 -->|Yes| A6{Error text?}
+    A6 -->|Topic not present in metadata /<br/>Broker may not be available| A6a[Wrong bootstrap string, or accessing<br/>from outside VPC, or broker down - check ActiveControllerCount]
+    A6 -->|Timed out waiting for<br/>connection CONNECTING| A6b[Wrong ZooKeeper string / ZK port SG]
+    A6 -->|Bootstrap broker<br/>disconnected on 9094| TLS[Branch B: missing SSL config]
+    click TLS "#branch-b" "Go to Branch B" _self
+```
+
+Steps:
+1. Confirm cluster health (Branch E) — overloaded or down brokers cause intermittent or total connectivity loss.
+2. `telnet <broker> <port>` (or `nc -vz`). If a single broker is unreachable while others work, use the One-Broker-Connectivity playbook.
+3. To isolate DNS: `dig +short <broker>` and try telnet by IP (broker IPs are publicly resolvable).
+4. Verify the **correct broker string and port** for the auth mode; confirm the client is in the same VPC, or how it connects (peering, endpoints, public access).
+5. Collect: cluster ARN, client VPC/subnet + IP (or EC2 instance id) for SG/NACL checks, network architecture, intermittent vs continuous + first-attempt or regression, exact command and full error.
+
+Common producer/consumer errors and meaning:
+- `Topic 'x' not present in metadata after 60000 ms` / `Broker may not be available` -> wrong bootstrap string, access from outside VPC, or a broker is down (check `ActiveControllerCount` = 1, `ZooKeeperSessionState`, `KafkaDataLogsDiskUsed`).
+- `Timed out waiting for connection while in state: CONNECTING` -> wrong ZooKeeper string or ZK port blocked by SG.
+- `Bootstrap broker ...:9094 disconnected` -> connecting to a TLS port without SSL config -> Branch B.
+
+Resolve vs escalate: SG/NACL/route/DNS/port/bootstrap-string/client-version are **customer-side**. If network and health are clean but brokers still refuse server-side, escalate.
+
+---
+
+## Branch B: SSL / TLS / mTLS handshake
+
+Source: SSL Handshake / mTLS · TLS errors in Producer/Consumer Errors
+
+```mermaid
+%%{init: {'flowchart': {'wrappingWidth': 400, 'nodeSpacing': 55, 'rankSpacing': 70, 'useMaxWidth': false}}}%%
+flowchart TD
+    B0[SSL / TLS handshake failure] --> B1{Cluster healthy + telnet 9094 OK?}
+    B1 -->|No| B1b[Branch E / Branch A first]
+    B1 -->|Yes| B2{Error text?}
+    B2 -->|Bootstrap broker<br/>9094 disconnected| B2a[Client missing SSL config on a TLS port]
+    B2 -->|Modification time of key store /<br/>Failed to load keystore| B2b[Wrong truststore/keystore path, corrupt file, or wrong password]
+    B2 -->|SSL handshake failed /<br/>SslAuthenticationException| B2c[mTLS: bad/expired client cert or keystore config]
+    B2 -->|keystore password<br/>was incorrect| B2d[Validate with keytool -list -v]
+    B2c --> B3[Check ACM Private CA notAfter validity;<br/>keytool -list -v -keystore for client cert DNAME + dates]
+    click B1b "#branch-e" "Go to Branch E" _self
+```
+
+Checks:
+- Plaintext (9092) is only available when the cluster has unauthenticated access enabled; otherwise a certificate is required.
+- `keytool -list -v -keystore <jks> -storepass <pass>` to view client cert DNAME and validity dates; verify keystore/truststore not corrupt and password correct.
+- For client-auth clusters, find the ACM Private CA cert ARN and check the `notAfter` validity on the ACM Private CA.
+- If certs are valid and it still fails, re-walk the official client setup doc for the relevant auth mode.
+
+Resolve vs escalate: cert validity, truststore/keystore path and password, and SSL client config are **customer-side**.
+
+---
+
+## Branch C: IAM Authentication
+
+Source: Troubleshooting steps for MSK IAM Auth
+
+```mermaid
+%%{init: {'flowchart': {'wrappingWidth': 400, 'nodeSpacing': 55, 'rankSpacing': 70, 'useMaxWidth': false}}}%%
+flowchart TD
+    C0[IAM auth failure / disconnects] --> C1{Cluster healthy + telnet 9098 OK + same VPC?}
+    C1 -->|No| C1b[Branch E / Branch A]
+    C1 -->|Yes| C2{Throttling or limits?}
+    C2 -->|Yes| C2a[SASL IAM auth limit 100 req/s per cluster - throttled beyond.<br/>Conn limit 3000; creation rate 100 new / 20 old clusters.<br/>Watch IAMNumberOfConnectionRequests, IAMTooManyConnections]
+    C2 -->|No| C3{Authorization deny?}
+    C3 -->|Yes| C3a[Test with Admin policy. Need kafka + kafka-cluster actions.<br/>Check kafka-authorizer.log, SCP. application.log allowed=false / explicitDeny]
+    C3 -->|No| C4{AUTH dashboard INTERNAL_ERRORs?}
+    C4 -->|ConnectionPoolTimeout| C4a[IAMAuthAgent overloaded - scale up / reduce load]
+    C4 -->|SocketTimeout| C4b[IAMAuthAgent unhealthy - patching? best practices? else escalate ST]
+    C4 -->|Unknown| C4c[Review application.log - escalate ST]
+    C4 -->|Too many sessions| C4d[Set awsRoleSessionName to role name to cut session count]
+    click C1b "#branch-e" "Go to Branch E" _self
+```
+
+Key facts:
+- Port **9098**, client in same VPC (or via peering/endpoint). Confirm the IAM auth JAR is exported and `client.properties` has the minimum IAM properties.
+- Limits: connection limit **3000**, connection creation rate **100/s** (new clusters, post-Feb 2023) or **20/s** (older); **SASL IAM authentication 100 requests/s per cluster** — beyond this requests are throttled. Monitor `IAMNumberOfConnectionRequests` and `IAMTooManyConnections`.
+- **All internal errors surface to the customer as "unauthorized."** On the AUTH dashboard distinguish: `ConnectionPoolTimeout` (agent overloaded -> scale up / reduce load), `SocketTimeout` (agent unhealthy, often during restarts/patching -> verify best practices, else escalate), `Unknown` (review `application.log` -> escalate).
+- Session load: high "authentication session metadata files" count overloads the agent (encryption/decryption is CPU-intensive). Set `awsRoleSessionName` to the IAM role name to limit sessions per role.
+- Authz: ask the customer to test with a full-access policy to confirm it is a policy problem; verify both `kafka` and `kafka-cluster` permissions, then SCPs. Inspect `kafka-authorizer.log` (CloudWatch Patterns for aggregated denies) and `application.log` (`allowed_=false` = IAM policy, `explicitDeny_=true` = SCP).
+
+Resolve vs escalate: policy/SCP/session-strategy/connection-rate are **customer-side**. Unhealthy IAMAuthAgent or persistent internal errors -> **escalate to Service Team** (IAM-policy denies in `application.log` can go to the IAM team).
+
+---
+
+## Branch D: ACL / Authorization (SASL/SCRAM & mTLS)
+
+Source: ACL Related issues
+
+For SASL/SCRAM and mTLS, authorization uses **Apache ACLs** (IAM uses IAM policy — see Branch C). If auth succeeds but operations are denied:
+- List ACLs: `kafka-acls.sh --bootstrap-server <bs> --command-config client.properties --list`.
+- Confirm the principal has ACLs for the operation (Read/Write/Describe) on the topic and group resources.
+- Note: missing/incorrect ACLs can also surface as `UnderReplicatedPartitions` symptoms per the Cluster Health playbook.
+
+Resolve vs escalate: ACL configuration is **customer-side**.
+
+---
+
+## Branch F: Broker Disk Full & Recovery
+
+Source: Broker Disk Full · Broker down even after storage increase
+
+```mermaid
+%%{init: {'flowchart': {'wrappingWidth': 400, 'nodeSpacing': 55, 'rankSpacing': 70, 'useMaxWidth': false}}}%%
+flowchart TD
+    F0[KafkaDataLogsDiskUsed high / broker down] --> F1{Disk usage and volume size}
+    F1 -->|greater than 93% and<br/>volume less than 16TB| F2[Advise increase EBS volume. Do NOT reboot after scaling]
+    F1 -->|volume = 16TB max| F3[Escalate ST to delete customer-specified topics]
+    F2 --> F4{Prior storage change in last 6h?}
+    F4 -->|Yes, OPTIMIZING| F5[6-24h+ cool-down between changes. Cannot scale again yet.<br/>Turn OFF autoscaling or it adds only 10% / 10GB]
+    F4 -->|No| F6{Disk usage less than 94%?}
+    F6 -->|Yes| F6a[Can delete unused/old topics to reclaim space]
+    F6 -->|No, greater than 94%| F6b[Delete/list commands may hang - cannot delete topics]
+    F0 --> F7{Broker still down after disk freed?}
+    F7 -->|Yes| F8[Unclean shutdown - log recovery in progress.<br/>server.log: Attempting recovery for all logs.<br/>Track RemainingLogsToRecover. Do NOT reboot]
+```
+
+Key facts:
+- Increase EBS when `KafkaDataLogsDiskUsed` &gt; **93%** and volume &lt; **16 TB**. **Do not reboot** after scaling — a reboot restarts Kafka from scratch.
+- Storage changes have a **6 to 24h+ optimization cool-down**; you cannot scale again during it. If running low while OPTIMIZING and `KafkaDataLogsDiskUsed` &lt; 94%, you may delete unused/old topics (command to size topics is in the playbook). At **&gt; 94%** the delete/list commands can hang.
+- **Turn off auto-scaling during optimization**, otherwise it only adds 10% or 10 GB when optimization completes.
+- At the **16 TB** max, the volume cannot grow — escalate to Service Team to delete customer-specified topics. AWS does **not** manually reduce disk usage or change retention for the customer.
+- **HEALING** state is normal MSK self-repair (unhealthy node/volume replacement); availability is unaffected if best practices are followed. Perpetual non-load-induced HEALING -> escalate.
+- **Broker still down after disk freed** = unclean-shutdown **log recovery**. Look for `Attempting recovery for all logs` (and "Recovering unflushed segment", "Loading producer state", etc.) in `server.log`. Track the `RemainingLogsToRecover` metric. Recovery can take hours (gp2 ~ 250 MiB/s, so ~1 TB ~ 70 min minimum). **Do not reboot during recovery** — it restarts from scratch. `num.recovery.threads.per.data.dir` speeds it up but must be set *before* the shutdown. Do not escalate to make recovery faster; it must finish on its own.
+
+Resolve vs escalate: storage increase, retention, autoscaling, and waiting out optimization/recovery are **customer-side**. 16 TB topic deletion, stuck optimization (&gt; 24h, cut EBS team TT), and slow-EBS HEALING are **escalations**.
+
+---
+
+## Branch G: High CPU
+
+Source: High CPU · Prometheus JMX
+
+```mermaid
+%%{init: {'flowchart': {'wrappingWidth': 400, 'nodeSpacing': 55, 'rankSpacing': 70, 'useMaxWidth': false}}}%%
+flowchart TD
+    G0[High CpuUser + CpuSystem] --> G1{BytesInPerSec / MessagesInPerSec correlate?}
+    G1 -->|Yes, skewed| G1a[Partition spread or producer partitioning strategy;<br/>or frequent offset commits hitting __consumer_offsets leader]
+    G1 -->|No| G2{PartitionCount over recommended?}
+    G2 -->|Yes| G2a[Reduce partitions to within per-broker limit]
+    G2 -->|No| G3{ConnectionCreationRate / TCPConnections high?}
+    G3 -->|Yes| G3a[Reduce client connection rate]
+    G3 -->|No| G4{Consumer groups greater than 1000 or frequent commits?}
+    G4 -->|Yes| G4a[Delete empty groups; reduce commit frequency]
+    G4 -->|No| G5{IAMAuthorizationCacheMissesPerSec greater than 2000/s?}
+    G5 -->|Yes| G5a[IAM authorization deny storm - roles describing<br/>unauthorized topics overflow the 3000-entry/30s deny cache]
+    G5 -->|No| G6[Prometheus over-scraping max 2/min, or too many<br/>transactional IDs. Else scale: greater than 70% CPU scale UP not out]
+```
+
+Contributors and checks:
+- **Traffic skew**: `BytesInPerSec`/`MessagesInPerSec` correlating with `CpuUser`. Causes: uneven partition spread, producer partitioning strategy, or a consumer group committing offsets too frequently (the `__consumer_offsets` leader broker shows higher `MessagesInPerSec`).
+- **Partition count**: high counts drive CPU; keep within the per-broker recommended limit (`PartitionCount` metric).
+- **Connections**: high `ConnectionCreationRate`/`TCPConnections` raises CPU.
+- **Consumer groups / offsets**: &gt; 1000 groups, or high commit frequency.
+- **IAM authorization deny storm**: roles repeatedly DESCRIBE topics they cannot access overflow the deny cache (3,000 entries, 30s TTL), forcing fresh ARPS calls that saturate the IAM auth agent. Check `IAMAuthorizationCacheMissesPerSec` (&gt; 2,000/s) and `IAMAuthorizationDenyCacheHitsPerSec` (near zero).
+- **Prometheus JMX over-scraping** (max ~2 scrapes/min) and **too many transactional IDs** also raise CPU.
+
+Remediation: address the contributor (reduce partitions, connection rate, empty groups, fix unauthorized DESCRIBE). Keep `CpuUser + CpuSystem` **&lt; 60%**. If utilization is **&gt; 70%, scale UP** to a bigger instance, do **not** scale out — adding brokers triggers partition reassignment that adds more CPU pressure.
+
+Resolve vs escalate: contributors and sizing are **customer-side**.
+
+---
+
+## Branch H: Performance & Under-Provisioned Cluster
+
+Source: Identifying under provisioned cluster · Performance · Scenario-based performance
+
+Under-provisioned checklist:
+- **t3.small**: `CpuCreditBalance` not draining; `MemoryUsed` not near 90% (1,932,735,283 bytes) — 90% then a metric gap suggests broker OOM.
+- Best practices: `PartitionCount` within range; CpuUser+CpuSystem **&lt; 60%**; `KafkaDataLogsDiskUsed` **&lt; 85%**; `HeapMemoryAfterGC` **&lt; 60%**.
+- m5: `ActiveControllerCount` sum = 1; `OfflinePartitionsCount` = 0; `UnderMinIsrPartitionCount` = 0; `RequestHandlerAvgIdlePercent` &gt; 0.3; `NetworkProcessorAvgIdlePercent` &gt; 0.3.
+- Network bandwidth: `TrafficShaping`, `BwInAllowanceExceeded`, `BwOutAllowanceExceeded`, `ConnTrackAllowanceExceeded` = 0.
+- gp2 volume = **250 MB/s, 16k IOPS**: `(VolumeReadBytes+VolumeWriteBytes)` cannot exceed ~15 GB/min; `(VolumeReadOps+VolumeWriteOps)` cannot exceed ~96k/min. m5.4xlarge+ can enable provisioned throughput up to **1000 MB/s**.
+- Message-version mismatch: `ProduceMessageConversionsPerSec`/`FetchMessageConversionsPerSec` non-zero (raises CPU).
+- Storage latency: Write/Read latency **&gt; 15 ms/op** triggers an auto-mitigation workflow.
+
+Cross-region throughput scenario: a client far from the cluster (e.g. different Region over public internet) can collapse to &lt; 1 MB/s vs 100+ MB/s in-region even when raw network bandwidth is similar. Recommended fix is a Kafka proxy (HAProxy/Nginx) in the cluster's Region, plus VPC peering/TGW. Validate with `kafka-producer-perf-test.sh` and `iperf`.
+
+Resolve vs escalate: right-sizing, throughput provisioning, and client placement are **customer-side guidance**; a service-quota/limit increase is a **Service Team** request.
+
+---
+
+## Branch I: Consumer Rebalancing
+
+Source: Consumer Rebalancing
+
+```mermaid
+%%{init: {'flowchart': {'wrappingWidth': 400, 'nodeSpacing': 55, 'rankSpacing': 70, 'useMaxWidth': false}}}%%
+flowchart TD
+    I0[Group keeps rebalancing / stuck REBALANCING] --> I1{Internal MSK group? e.g. amazon.msk.canary.group}
+    I1 -->|Yes| I1a[Normal behavior - advise customer]
+    I1 -->|No| I2{Cluster healthy? Branch E}
+    I2 -->|No| I2a[Overloaded brokers cause frequent rebalances]
+    I2 -->|Yes| I3{Client hosts healthy / heartbeating?}
+    I3 -->|No| I3a[Unhealthy clients miss heartbeats - coordinator marks them dead]
+    I3 -->|Yes| I4{Kafka 2.3.1 / 2.4.1?}
+    I4 -->|Yes| I4a[Known bug - advise upgrade]
+    I4 -->|No| I5[Tune consumer config + reboot coordinating broker if stuck]
+```
+
+Rebalance triggers: a consumer joins, shuts down cleanly, is considered dead (missed heartbeats within `session.timeout.ms`, or didn't process `max.poll.records` within `max.poll.interval.ms`), or partitions are added.
+
+Steps and config levers:
+- Identify the coordinating broker: `kafka-consumer-groups.sh --describe --group <g>` and `... --state`. If stuck, reboot the coordinating broker (only if cluster is HA).
+- Increase `max.poll.interval.ms` or reduce `max.poll.records`; increase `session.timeout.ms` (paired with `heartbeat.interval.ms`) — higher reduces accidental rebalances but slows real-failure detection.
+- Use `CooperativeStickyAssignor` to minimize reassignment; use `group.instance.id` for **static membership**.
+
+Resolve vs escalate: client health and consumer config are **customer-side**.
+
+---
+
+## Branch J: High Consumer Lag
+
+Source: Troubleshooting High Consumer Lag
+
+Measure: `kafka-consumer-groups.sh --bootstrap-server <bs> --group <g> --describe` (or CloudWatch consumer-lag metrics).
+
+Checklist:
+- **Consumer-to-partition ratio** near **1:1**; if lag persists, add partitions and consumers.
+- Identify an **outlier** partition contributing disproportionately.
+- Check **consumer host** resource starvation (slow processing -> lag).
+- Check **rebalancing** (Branch I) — partitions are revoked during rebalance, spiking lag.
+- Tune consumer config: `fetch.min.bytes`, `fetch.partition.min.bytes`, `max.poll.interval.ms`, `max.poll.records`.
+- Large **message size** -> add consumer instances; review **application design**; monitor **broker CPU** (Branch G); ensure **even partition distribution** and correct RF; check **network latency** between consumer and cluster.
+
+Missing lag metrics:
+- Metrics only emit with **active consumption** from the topic.
+- A colon `:` in the consumer group name breaks JMX MBean naming -> no lag metric.
+- ConsumerLagAgent health issues -> forward to Service Team.
+
+Resolve vs escalate: ratio, config, app design are **customer-side**; ConsumerLagAgent issues -> **Service Team**.
+
+---
+
+## Branch K: Topic Config / "Too many open files"
+
+Source: Too many open files · Kafka Tuning Config
+
+Error: `java.io.IOException: Too many open files`. Symptoms: high disk/CPU, high partition count, broker crashes, stalled version upgrade.
+
+Root causes and fixes:
+- `segment.ms` / `segment.bytes` set too low -> frequent segment rolls -> many memory-mapped index+data files. Kafka fails to start near the **262,144** files-per-process limit. Use defaults: `segment.bytes` = **1 GiB** (1073741824), `segment.ms` = **7 days** (604800000).
+- Idle client sockets not closed -> set `connections.max.idle.ms` (broker server closes idle sockets).
+- Overly aggressive compaction (`min.cleanable.dirty.ratio`, `max.compaction.lag.ms` too low) also creates excess segment files.
+
+Resolve vs escalate: topic/broker configuration is **customer-side**.
+
+---
+
+## Lifecycle note: Kafka version end-of-support
+
+Source: Kafka Version End-of-Support Extension. Not a fault branch — used when a customer is on (or past) an end-of-support Kafka version and needs an extension or upgrade guidance. Old versions can also cause specific bugs (e.g. the 2.3.1/2.4.1 rebalance bug in Branch I).
+
+---
+
+## Reference: Broker logs (CloudWatch Logs Insights)
+
+Source: Broker Logs · DataPlane CloudWatch Logs Runbook
+
+| Need | Log group | Filter |
+| --- | --- | --- |
+| Kafka restarted | `server.log` | `@message like "kafka.server.KafkaServer"` |
+| Log recovery in progress | `server.log` | `@message like "recovery for all logs"` |
+| Offline partitions | `state-change.log` | `OfflinePartition` + `Changed partition` |
+| Topic created / deleted | `controller.log` | `"New topics"` / `"Deletion of topic" ... "successfully completed"` |
+| IAM authz denies | `kafka-authorizer.log` | CloudWatch Patterns for aggregated denies |
+| IAM auth agent internals | `application.log` | `allowed_=false` / `explicitDeny_=true` |
+
+
+---
+
+## When to escalate to the Service Team (Kafka)
+
+- Perpetual, non-load-induced HEALING; controller stuck; broker not recovering after expected time.
+- Volume optimization stuck &gt; 24h (also cut an EBS team TT); slow-EBS-induced HEALING with normal CPU.
+- 16 TB volume requiring topic deletion to reclaim space.
+- Unhealthy IAMAuthAgent or persistent `SocketTimeout`/`Unknown` internal auth errors; IAM-policy denies needing the IAM team.
+- ConsumerLagAgent health issues.
+
+Always confirm the customer follows MSK best practices and the cluster is sized correctly before escalating; most reason codes resolve with customer-side configuration, sizing, or waiting out a managed workflow.
+</script>
+
+<script src="https://cdn.jsdelivr.net/npm/marked@12/marked.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
+<script>
+  (function () {
+    var status = document.getElementById('status');
+    if (!window.marked) {
+      status.textContent = 'Could not load marked.js from the CDN (offline or blocked). Open the -nojs.html version instead.';
+      return;
+    }
+    try {
+      var md = document.getElementById('md').textContent;
+
+      // Version-independent: pull mermaid fences out of the raw markdown BEFORE
+      // parsing, so we never depend on marked's (changing) code-renderer API.
+      var blocks = [];
+      md = md.replace(/```mermaid\s*\n([\s\S]*?)```/g, function (_, code) {
+        var i = blocks.push(code) - 1;
+        return '\n\n@@MERMAID' + i + '@@\n\n';
+      });
+
+      var html = (typeof marked.parse === 'function') ? marked.parse(md) : marked(md);
+
+      // Swap placeholders back in as mermaid containers (handle the <p> wrap too).
+      html = html
+        .replace(/<p>\s*@@MERMAID(\d+)@@\s*<\/p>/g, function (_, i) {
+          return '<div class="mermaid">' + blocks[i] + '</div>';
+        })
+        .replace(/@@MERMAID(\d+)@@/g, function (_, i) {
+          return '<div class="mermaid">' + blocks[i] + '</div>';
+        });
+
+      document.getElementById('content').innerHTML = html;
+
+      // Assign short, stable anchor ids to branch headings so mermaid click links resolve.
+      document.querySelectorAll('#content h2, #content h3').forEach(function (h) {
+        var t = h.textContent.trim();
+        var m = t.match(/^Branch\s+([A-Za-z])\b/);
+        if (m) { h.id = 'branch-' + m[1].toLowerCase(); }
+        else if (/^Step\s*0/i.test(t)) { h.id = 'step-0'; }
+        h.style.scrollMarginTop = '12px';
+      });
+
+      if (window.mermaid) {
+        mermaid.initialize({ startOnLoad: false, securityLevel: 'loose', theme: 'default' });
+        var nodes = document.querySelectorAll('.mermaid');
+        var done = mermaid.run ? mermaid.run({ nodes: nodes }) : mermaid.init(undefined, nodes);
+        Promise.resolve(done).then(function () { status.style.display = 'none'; })
+          .catch(function (e) { status.textContent = 'Mermaid render error: ' + e.message; });
+      } else {
+        status.textContent = 'Could not load mermaid.js from the CDN (offline or blocked). Open the -nojs.html version instead.';
+      }
+    } catch (e) {
+      status.textContent = 'Render error: ' + e.message + ' — use the -nojs.html version.';
+    }
+  })();
+</script>
+</body>
+</html>
